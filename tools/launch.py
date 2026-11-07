@@ -4,10 +4,11 @@
 
     python tools/launch.py dev|ng|ae [--profile ИМЯ] [--load [ИМЯ_СЕЙВА]]
 
---load без имени — самый новый сейв профиля (LocalSaves: profiles\\<профиль>\\saves, иначе My Games\\Fallout4\\Saves);
-грузится консольной командой load из главного меню (не клавишами меню: экран «Press any button» принимает
-нажатия не сразу после открытия MainMenu). Скрипт ждёт канал, главное меню и (с --load) конец загрузки, печатает
-pid игры. Закрыть игру: python tools/ri.py cmd qqq.
+--load без имени — самый новый сейв (LocalSaves: profiles\\<профиль>\\saves, иначе My Games\\Fallout4\\Saves):
+«Продолжить» главного меню, E раз в секунду, пока не пойдёт загрузка (Victor 2026-11-07: так не нужно ловить
+тайминги — экран «Press any button» принимает нажатия не сразу после открытия MainMenu); заодно E закрывает
+окно «нужны материалы, которых уже нет» (OK). --load ИМЯ — консольная команда load, E — только на такое окно.
+Скрипт ждёт канал, главное меню и (с --load) конец загрузки, печатает pid игры. Закрыть игру: python tools/ri.py cmd qqq.
 """
 
 import argparse
@@ -74,9 +75,23 @@ def main():
         sys.exit('главное меню не открылось за 180 с')
     print('%.0f s: главное меню' % (time.time() - start))
     if args.load is not None:
-        save = args.load or latest_save(root, profile)
-        time.sleep(2)
-        print('load "%s": %s' % (save, client.send('cmd load "%s"' % save)))
+        if args.load:                                   # a named save: the console's load
+            time.sleep(2)
+            print('load "%s": %s' % (args.load, client.send('cmd load "%s"' % args.load)))
+        else:                                           # the newest: Continue, as Victor does it (2026-11-07)
+            print('Continue (newest save: %s)' % latest_save(root, profile))
+        # E once a second till the load starts (Victor: no timings to follow): «Press any button», Continue and
+        # its confirmation, the «content no longer present» box (OK = E); never once the loading screen is up -
+        # in the game E is Activate
+        presses = 0
+        while time.time() - start < 300:
+            if client.send('menu LoadingMenu') == 'ok open' or client.send('menu HUDMenu') == 'ok open':
+                break
+            if not args.load or client.send('menu MessageBoxMenu') == 'ok open':
+                client.send('key 69')                   # E
+                presses += 1
+            time.sleep(1.0)
+        print('%.0f s: загрузка пошла (E нажата %d раз)' % (time.time() - start, presses))
         loaded = wait(lambda: client.send('menu MainMenu') == 'ok closed' and client.send('menu LoadingMenu') == 'ok closed'
                       and client.send('menu HUDMenu') == 'ok open', 180)
         print('%.0f s: %s' % (time.time() - start, 'сейв загружен' if loaded else 'сейв НЕ загрузился за 180 с'))

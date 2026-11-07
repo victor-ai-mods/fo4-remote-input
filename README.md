@@ -49,6 +49,8 @@ the OG/NG DLL (NG ids checked in the NG exe, not run on the NG bench yet).
 python tools/build.py [--ae | --all]     # build/vs (OG 1.10.163 + NG 1.10.984), build/ae (AE 1.11.x)
 python tools/deploy.py dev|ng|ae         # MO2 mod "Remote Input (dev)" on a bench (game and MO2 closed)
 python tools/launch.py dev|ng|ae [--load [save]]   # start in the background, wait for the menu / the load
+                                         # (--load alone: Continue by E once a second till the load starts -
+                                         #  also OKs the missing-content box; --load NAME: console load)
 python tools/ri.py ping                  # client; also: key f1, key grave, text "...", cmd "...", menu Console
 python tools/ri.py cmd qqq               # quit the game
 ```
