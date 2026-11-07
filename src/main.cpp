@@ -32,6 +32,8 @@ namespace
 	constexpr std::size_t   kKeyState = 0x170;           // BSPCKeyboardDevice: current state by virtual key
 
 	constexpr std::uint32_t kDefaultHoldMs = 80;         // several frames even at a low frame rate
+	constexpr std::size_t   kCharsPerFrame = 8;          // typed text: characters per UI task (see "text")
+	constexpr std::uint32_t kCharPauseMs = 40;           // between those tasks: at least one frame
 	constexpr auto          kTaskTimeout = 5s;
 
 	[[nodiscard]] std::uintptr_t GameAddress([[maybe_unused]] std::uint64_t a_og, [[maybe_unused]] std::uint64_t a_ng,
@@ -56,11 +58,11 @@ namespace
 		return reinterpret_cast<volatile std::uint8_t*>(keyboard + kKeyState);
 	}
 
-	// Keys the current client holds down: released when it disconnects.
-	std::mutex              g_heldLock;
-	std::set<std::uint8_t>  g_held;
+	// Keys each client holds down: released when it disconnects.
+	std::mutex                                        g_heldLock;
+	std::map<std::uint64_t, std::set<std::uint8_t>>   g_held;
 
-	bool SetKey(std::uint8_t a_vk, bool a_down)
+	bool SetKey(std::uint64_t a_client, std::uint8_t a_vk, bool a_down)
 	{
 		const auto state = KeyState();
 		if (!state) {
@@ -69,19 +71,22 @@ namespace
 		state[a_vk] = a_down ? 1 : 0;
 		std::lock_guard guard{ g_heldLock };
 		if (a_down) {
-			g_held.insert(a_vk);
+			g_held[a_client].insert(a_vk);
 		} else {
-			g_held.erase(a_vk);
+			g_held[a_client].erase(a_vk);
 		}
 		return true;
 	}
 
-	void ReleaseAll()
+	void Release(std::uint64_t a_client)
 	{
 		std::set<std::uint8_t> held;
 		{
 			std::lock_guard guard{ g_heldLock };
-			held.swap(g_held);
+			if (const auto it = g_held.find(a_client); it != g_held.end()) {
+				held.swap(it->second);
+				g_held.erase(it);
+			}
 		}
 		if (const auto state = KeyState()) {
 			for (const auto vk : held) {
@@ -152,7 +157,7 @@ namespace
 	}
 
 	// Request line: "<verb> <argument>". Replies "ok ..." or "err ...".
-	std::string Handle(const std::string& a_line)
+	std::string Handle(std::uint64_t a_client, const std::string& a_line)
 	{
 		const auto space = a_line.find(' ');
 		const auto verb = std::string_view{ a_line }.substr(0, space);
@@ -167,7 +172,7 @@ namespace
 			if (!vk) {
 				return "err bad virtual key: " + arg;
 			}
-			return SetKey(*vk, verb == "down") ? "ok" : "err no keyboard device yet";
+			return SetKey(a_client, *vk, verb == "down") ? "ok" : "err no keyboard device yet";
 		}
 		if (verb == "key") {
 			// key <vk> [hold ms]
@@ -178,15 +183,15 @@ namespace
 			if (!vk || !hold) {
 				return "err usage: key <vk> [hold ms]";
 			}
-			if (!SetKey(*vk, true)) {
+			if (!SetKey(a_client, *vk, true)) {
 				return "err no keyboard device yet";
 			}
 			RemoteInput::Pipe::Sleep(*hold);
-			SetKey(*vk, false);
+			SetKey(a_client, *vk, false);
 			return "ok";
 		}
 		if (verb == "release") {
-			ReleaseAll();
+			Release(a_client);
 			return "ok";
 		}
 		if (verb == "text") {
@@ -194,22 +199,45 @@ namespace
 			if (chars.empty()) {
 				return "err empty or invalid UTF-8 text";
 			}
-			const bool done = OnUI([chars] {
-				for (const auto ch : chars) {
-					AddChar(ch);
+			// The engine's input event queue holds a fixed number of events per frame: 39 characters added at once
+			// reached the console line as its first ~30 (AE and OG, 2026-11-07), the rest was dropped. So a few per
+			// UI task, with a pause that lets a frame pass between them.
+			for (std::size_t at = 0; at < chars.size(); at += kCharsPerFrame) {
+				const auto part = chars.substr(at, kCharsPerFrame);
+				if (!OnUI([part] {
+						for (const auto ch : part) {
+							AddChar(ch);
+						}
+					})) {
+					return "err the game did not run the UI task (5 s)";
 				}
+				RemoteInput::Pipe::Sleep(kCharPauseMs);
+			}
+			return std::format("ok {} char(s)"sv, chars.size());
+		}
+		if (verb == "menu") {
+			// menu <name>: is that menu open (Console, LoadingMenu, MainMenu, PipboyMenu, MessageBoxMenu, ...)
+			if (arg.empty()) {
+				return "err usage: menu <menu name>";
+			}
+			auto open = std::make_shared<std::atomic<bool>>(false);
+			const bool done = OnUI([arg, open] {
+				const auto ui = RE::UI::GetSingleton();
+				open->store(ui && ui->GetMenuOpen(arg));
 			});
-			return done ? std::format("ok {} char(s)"sv, chars.size()) : "err the game did not run the UI task (5 s)"s;
+			return done ? (open->load() ? "ok open"s : "ok closed"s) : "err the game did not run the UI task (5 s)"s;
 		}
 		if (verb == "cmd") {
 			if (arg.empty()) {
 				return "err usage: cmd <console command>";
 			}
 			logger::info("cmd: {}"sv, arg);
+			// A command can hold the main thread for long ("load <save>" from the main menu: until the save is
+			// loaded), so no reply within 5 s is not an error; the command stays queued and runs.
 			const bool done = OnUI([arg] { RE::Console::ExecuteCommand(arg.c_str()); });
-			return done ? "ok"s : "err the game did not run the UI task (5 s)"s;
+			return done ? "ok"s : "ok pending (not finished after 5 s)"s;
 		}
-		return "err unknown request (ping, down, up, key, release, text, cmd): " + std::string{ verb };
+		return "err unknown request (ping, down, up, key, release, text, cmd, menu): " + std::string{ verb };
 	}
 }
 
@@ -253,7 +281,23 @@ extern "C" DLLEXPORT bool F4SEAPI F4SEPlugin_Load(const F4SE::LoadInterface* a_f
 		return true;
 	}
 #endif
-	RemoteInput::Pipe::Start(Handle, ReleaseAll);
+	RemoteInput::Pipe::Start(Handle, Release);
 	logger::info("listening on {}"sv, RemoteInput::Pipe::Name());
+
+	// Start in the background (Pipe.h KeepInBackground) only when tools\launch.py started the game (it sets
+	// FO4RI_START_BACKGROUND=1; MO2 passes the environment on): a game Victor starts himself is left alone. It lasts
+	// until 15 s after the first save load, at most RemoteInput.ini [General] iStartInBackgroundSeconds (300; 0 = off).
+	const auto seconds = RemoteInput::Pipe::IniInt("iStartInBackgroundSeconds", 300);
+	if (seconds > 0 && RemoteInput::Pipe::EnvFlag("FO4RI_START_BACKGROUND")) {
+		RemoteInput::Pipe::KeepInBackground(static_cast<std::uint32_t>(seconds),
+			[](const std::string& a_text) { logger::info("{}"sv, a_text); });
+		if (const auto messaging = F4SE::GetMessagingInterface()) {
+			messaging->RegisterListener([](F4SE::MessagingInterface::Message* a_msg) {
+				if (a_msg && a_msg->type == F4SE::MessagingInterface::kPostLoadGame) {
+					RemoteInput::Pipe::StopKeepingInBackground(15);
+				}
+			});
+		}
+	}
 	return true;
 }

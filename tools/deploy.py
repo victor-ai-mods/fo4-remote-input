@@ -97,6 +97,10 @@ def main():
     backup(root, dest)
     shutil.copy2(source, dest)
     print('DLL:', dest)
+    ini = os.path.join(plugins, 'RemoteInput.ini')
+    if not os.path.exists(ini):                 # kept if already there: the bench's own setting
+        shutil.copy2(os.path.join(ROOT, 'RemoteInput.ini'), ini)
+        print('ini:', ini)
     for profile in profiles:
         changed = set_modlist(root, profile, True)
         note = '' if always_active(root, profile) else ' — НЕТ bAlwaysActive=1 в Fallout4.ini: в фоне игра будет спать'

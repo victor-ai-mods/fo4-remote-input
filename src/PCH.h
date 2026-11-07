@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <format>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
